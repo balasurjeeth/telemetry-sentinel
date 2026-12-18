@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telemetry Sentinel</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #0d1117; color: #e6edf3; }
+    body { max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { margin-bottom: .25rem; } .muted { color: #8b949e; }
+    .status { display: flex; gap: 1.5rem; margin: 1rem 0; }
+    canvas { width: 100%; height: 320px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; }
+    #alerts { padding-left: 1.2rem; } #alerts li { margin: .45rem 0; color: #ff7b72; }
+  </style>
+</head>
+<body>
+  <h1>Telemetry Sentinel</h1>
+  <div class="muted">Live sensor readings · rolling Z-score anomaly detection</div>
+  <div class="status"><span id="connection">Connecting…</span><span id="count">0 readings</span></div>
+  <canvas id="plot" aria-label="Recent sensor readings"></canvas>
+  <h2>Recent anomalies</h2><ul id="alerts"></ul>
+  <script>
+    const canvas = document.getElementById('plot'), ctx = canvas.getContext('2d');
+    const readings = [], maxPoints = 300;
+    function draw() {
+      const rect = canvas.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+      canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
+      ctx.scale(dpr, dpr); ctx.clearRect(0, 0, rect.width, rect.height);
+      if (!readings.length) return;
+      const values = readings.map(p => p.value), low = Math.min(...values), high = Math.max(...values);
+      const span = high - low || 1, pad = 24, width = rect.width - pad * 2, height = rect.height - pad * 2;
+      ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 2; ctx.beginPath();
+      readings.forEach((point, i) => {
+        const x = pad + i / Math.max(readings.length - 1, 1) * width;
+        const y = pad + (high - point.value) / span * height;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke(); ctx.fillStyle = '#8b949e'; ctx.fillText(`${high.toFixed(2)} → ${low.toFixed(2)}`, pad, 16);
+    }
+    function addAlert(a) {
+      const li = document.createElement('li');
+      li.textContent = `${a.timestamp} · ${a.sensor_id}/${a.metric}: ${a.value} (z=${Number(a.score).toFixed(2)})`;
+      document.getElementById('alerts').prepend(li);
+      while (document.getElementById('alerts').children.length > 30) document.getElementById('alerts').lastChild.remove();
+    }
+    async function loadHistory() {
+      const rows = await fetch('/api/history?limit=300').then(r => r.json());
+      readings.splice(0, readings.length, ...rows); draw();
+      document.getElementById('count').textContent = `${readings.length} readings`;
+    }
+    const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+    socket.onopen = () => document.getElementById('connection').textContent = 'Live';
+    socket.onclose = () => document.getElementById('connection').textContent = 'Disconnected';
+    socket.onmessage = ({ data }) => {
+      const event = JSON.parse(data);
+      if (event.type === 'telemetry') {
+        readings.push(event); if (readings.length > maxPoints) readings.shift();
+        draw(); document.getElementById('count').textContent = `${readings.length} readings`;
+      } else if (event.type === 'alert') addAlert(event.alert);
+    };
+    loadHistory().catch(console.error); window.addEventListener('resize', draw);
+  </script>
+</body>
+</html>
