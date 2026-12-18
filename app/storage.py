@@ -84,6 +84,20 @@ class SQLiteStore:
                     alerts,
                 )
 
+    async def prune_before(self, cutoff: datetime) -> tuple[int, int]:
+        return await asyncio.to_thread(self._prune_before, cutoff)
+
+    def _prune_before(self, cutoff: datetime) -> tuple[int, int]:
+        cutoff_text = cutoff.astimezone(timezone.utc).isoformat()
+        with self._connect() as connection:
+            telemetry_deleted = connection.execute(
+                "DELETE FROM telemetry WHERE timestamp < ?", (cutoff_text,)
+            ).rowcount
+            alerts_deleted = connection.execute(
+                "DELETE FROM alerts WHERE timestamp < ?", (cutoff_text,)
+            ).rowcount
+        return telemetry_deleted, alerts_deleted
+
     async def history(
         self,
         limit: int,
