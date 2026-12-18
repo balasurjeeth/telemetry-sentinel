@@ -1,6 +1,8 @@
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
@@ -10,17 +12,36 @@ from app.engine import TelemetryEngine
 from app.models import TelemetryBatch
 from app.storage import SQLiteStore
 
+logger = logging.getLogger(__name__)
+
 store = SQLiteStore(os.getenv("TELEMETRY_DB", "telemetry.db"))
 engine = TelemetryEngine(store)
+
+
+async def _prune_expired_data() -> None:
+    while True:
+        await asyncio.sleep(3600)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        try:
+            await store.prune_before(cutoff)
+        except Exception:
+            logger.exception("Failed to prune expired telemetry data")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await store.initialize()
+    await store.prune_before(datetime.now(timezone.utc) - timedelta(days=7))
     await engine.start()
+    cleanup_task = asyncio.create_task(_prune_expired_data(), name="telemetry-retention")
     try:
         yield
     finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
         await engine.stop()
 
 

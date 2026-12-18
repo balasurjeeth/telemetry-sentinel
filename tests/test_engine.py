@@ -1,4 +1,6 @@
+import asyncio
 from datetime import datetime, timezone
+from threading import Event
 
 from app.engine import RollingZScore
 from app.models import TelemetryPoint
@@ -53,3 +55,31 @@ def test_submit_drops_oldest_samples_and_admits_newest() -> None:
     for _ in queued:
         engine.queue.task_done()
     assert engine.dropped_samples == 6
+
+
+def test_partial_batch_flushes_after_interval() -> None:
+    from app.engine import TelemetryEngine
+
+    class Store:
+        def __init__(self) -> None:
+            self.written = Event()
+            self.row_count = 0
+
+        async def write_batch(self, rows, alerts) -> None:
+            self.row_count = len(rows)
+            self.written.set()
+
+    async def run() -> None:
+        store = Store()
+        engine = TelemetryEngine(
+            store=store, batch_size=10, flush_interval_seconds=0.01
+        )
+        await engine.start()
+        engine.submit([point(1.0)])
+        try:
+            assert await asyncio.to_thread(store.written.wait, 1)
+            assert store.row_count == 1
+        finally:
+            await engine.stop()
+
+    asyncio.run(run())

@@ -1,6 +1,6 @@
 import asyncio
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.storage import SQLiteStore
 
@@ -45,3 +45,30 @@ def test_startup_migrates_existing_database_and_persists_timestamps(tmp_path) ->
     alerts = asyncio.run(store.recent_alerts(10))
     assert alerts[0]["device_uptime_ms"] == 1250
     assert alerts[0]["host_monotonic_ns"] == 987654322
+
+
+def test_prune_before_removes_expired_telemetry_and_alerts(tmp_path) -> None:
+    store = SQLiteStore(str(tmp_path / "retention.db"))
+    asyncio.run(store.initialize())
+    old_timestamp = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    recent_timestamp = datetime.now(timezone.utc).isoformat()
+    asyncio.run(
+        store.write_batch(
+            [
+                (old_timestamp, "motor-1", "current", 1.0, 0, None, None, None),
+                (recent_timestamp, "motor-1", "current", 2.0, 0, None, None, None),
+            ],
+            [
+                (old_timestamp, "motor-1", "current", 8.0, 4.0, "spike", None, None),
+                (recent_timestamp, "motor-1", "current", 9.0, 4.5, "spike", None, None),
+            ],
+        )
+    )
+
+    deleted = asyncio.run(
+        store.prune_before(datetime.now(timezone.utc) - timedelta(days=7))
+    )
+
+    assert deleted == (1, 1)
+    assert len(asyncio.run(store.history(10))) == 1
+    assert len(asyncio.run(store.recent_alerts(10))) == 1

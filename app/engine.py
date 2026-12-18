@@ -42,15 +42,22 @@ class RollingZScore:
 
 class TelemetryEngine:
     def __init__(
-        self, store: SQLiteStore, queue_size: int = 10_000, batch_size: int = 500
+        self,
+        store: SQLiteStore,
+        queue_size: int = 10_000,
+        batch_size: int = 500,
+        flush_interval_seconds: float = 0.25,
     ) -> None:
         if queue_size < 1:
             raise ValueError("queue_size must be positive")
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
+        if flush_interval_seconds <= 0:
+            raise ValueError("flush_interval_seconds must be positive")
         self.store = store
         self.queue: asyncio.Queue[TelemetryPoint] = asyncio.Queue(maxsize=queue_size)
         self.batch_size = batch_size
+        self.flush_interval_seconds = flush_interval_seconds
         self.dropped_samples = 0
         self.detector = RollingZScore()
         self.write_errors = 0
@@ -109,10 +116,14 @@ class TelemetryEngine:
         while True:
             first = await self.queue.get()
             batch = [first]
+            flush_deadline = asyncio.get_running_loop().time() + self.flush_interval_seconds
             while len(batch) < self.batch_size:
+                remaining = flush_deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
                 try:
-                    batch.append(self.queue.get_nowait())
-                except asyncio.QueueEmpty:
+                    batch.append(await asyncio.wait_for(self.queue.get(), timeout=remaining))
+                except asyncio.TimeoutError:
                     break
             rows: list[tuple[Any, ...]] = []
             alert_rows: list[tuple[Any, ...]] = []
