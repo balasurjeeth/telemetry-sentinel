@@ -1,5 +1,7 @@
 import asyncio
 import random
+import time
+from datetime import datetime, timezone
 
 import httpx
 
@@ -14,16 +16,38 @@ async def main() -> None:
             if index and index % 400 == 0:
                 current += 3.0
                 temperature += 12.0
+            timestamp = datetime.now(timezone.utc).isoformat()
+            device_uptime_ms = index * 100
             response = await client.post(
                 url,
                 json={
                     "points": [
-                        {"sensor_id": "motor-1", "metric": "current", "value": round(current, 3)},
-                        {"sensor_id": "motor-1", "metric": "temperature", "value": round(temperature, 3)},
+                        {
+                            "sensor_id": "motor-1",
+                            "metric": "current",
+                            "value": round(current, 3),
+                            "timestamp": timestamp,
+                            "device_uptime_ms": device_uptime_ms,
+                            "host_monotonic_ns": time.monotonic_ns(),
+                        },
+                        {
+                            "sensor_id": "motor-1",
+                            "metric": "temperature",
+                            "value": round(temperature, 3),
+                            "timestamp": timestamp,
+                            "device_uptime_ms": device_uptime_ms,
+                            "host_monotonic_ns": time.monotonic_ns(),
+                        },
                     ]
                 },
             )
             response.raise_for_status()
+            result = response.json()
+            if result["dropped"]:
+                print(
+                    f"Ingestion pressure: dropped {result['dropped']} queued sample(s); "
+                    f"{result['total_dropped']} dropped since startup"
+                )
             index += 1
             await asyncio.sleep(0.1)
 
