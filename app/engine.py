@@ -44,9 +44,14 @@ class TelemetryEngine:
     def __init__(
         self, store: SQLiteStore, queue_size: int = 10_000, batch_size: int = 500
     ) -> None:
+        if queue_size < 1:
+            raise ValueError("queue_size must be positive")
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
         self.store = store
         self.queue: asyncio.Queue[TelemetryPoint] = asyncio.Queue(maxsize=queue_size)
         self.batch_size = batch_size
+        self.dropped_samples = 0
         self.detector = RollingZScore()
         self.write_errors = 0
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -65,12 +70,20 @@ class TelemetryEngine:
                 pass
             self._worker = None
 
-    def submit(self, points: list[TelemetryPoint]) -> bool:
-        if len(points) > self.queue.maxsize - self.queue.qsize():
-            return False
-        for point in points:
+    def submit(self, points: list[TelemetryPoint]) -> tuple[int, int]:
+        needed = max(0, self.queue.qsize() + len(points) - self.queue.maxsize)
+        queued_to_drop = min(needed, self.queue.qsize())
+        for _ in range(queued_to_drop):
+            self.queue.get_nowait()
+            self.queue.task_done()
+
+        admitted_points = points[-self.queue.maxsize:]
+        dropped_from_request = len(points) - len(admitted_points)
+        dropped = queued_to_drop + dropped_from_request
+        self.dropped_samples += dropped
+        for point in admitted_points:
             self.queue.put_nowait(point)
-        return True
+        return len(admitted_points), dropped
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
@@ -113,7 +126,16 @@ class TelemetryEngine:
                 score, reason = self.detector.check(point)
                 anomaly = reason is not None
                 rows.append(
-                    (timestamp_text, point.sensor_id, point.metric, point.value, int(anomaly), score)
+                    (
+                        timestamp_text,
+                        point.sensor_id,
+                        point.metric,
+                        point.value,
+                        int(anomaly),
+                        score,
+                        point.device_uptime_ms,
+                        point.host_monotonic_ns,
+                    )
                 )
                 events.append({
                     "type": "telemetry",
@@ -121,16 +143,36 @@ class TelemetryEngine:
                     "sensor_id": point.sensor_id,
                     "metric": point.metric,
                     "value": point.value,
+                    "device_uptime_ms": point.device_uptime_ms,
+                    "host_monotonic_ns": point.host_monotonic_ns,
                     "anomaly": anomaly,
                     "score": score,
                 })
                 if anomaly:
-                    alert_row = (timestamp_text, point.sensor_id, point.metric, point.value, score, reason)
+                    alert_row = (
+                        timestamp_text,
+                        point.sensor_id,
+                        point.metric,
+                        point.value,
+                        score,
+                        reason,
+                        point.device_uptime_ms,
+                        point.host_monotonic_ns,
+                    )
                     alert_rows.append(alert_row)
                     alert_events.append({
                         "type": "alert",
                         "alert": dict(zip(
-                            ("timestamp", "sensor_id", "metric", "value", "score", "reason"),
+                            (
+                                "timestamp",
+                                "sensor_id",
+                                "metric",
+                                "value",
+                                "score",
+                                "reason",
+                                "device_uptime_ms",
+                                "host_monotonic_ns",
+                            ),
                             alert_row,
                         )),
                     })

@@ -3,7 +3,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from app.engine import TelemetryEngine
@@ -34,14 +34,23 @@ async def dashboard() -> FileResponse:
 
 @app.post("/api/telemetry", status_code=202)
 async def ingest(batch: TelemetryBatch) -> dict[str, Any]:
-    if not engine.submit(batch.points):
-        raise HTTPException(status_code=503, detail="Ingestion queue is full; retry with backoff")
-    return {"accepted": len(batch.points), "queue_depth": engine.queue.qsize()}
+    accepted, dropped = engine.submit(batch.points)
+    return {
+        "accepted": accepted,
+        "dropped": dropped,
+        "total_dropped": engine.dropped_samples,
+        "queue_depth": engine.queue.qsize(),
+    }
 
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "queue_depth": engine.queue.qsize(), "write_errors": engine.write_errors}
+    return {
+        "status": "ok",
+        "queue_depth": engine.queue.qsize(),
+        "dropped_samples": engine.dropped_samples,
+        "write_errors": engine.write_errors,
+    }
 
 
 @app.get("/api/history")

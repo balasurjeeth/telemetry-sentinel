@@ -32,7 +32,9 @@ class SQLiteStore:
                     metric TEXT NOT NULL,
                     value REAL NOT NULL,
                     anomaly INTEGER NOT NULL DEFAULT 0,
-                    score REAL
+                    score REAL,
+                    device_uptime_ms INTEGER,
+                    host_monotonic_ns INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_telemetry_time
                     ON telemetry(timestamp DESC);
@@ -45,12 +47,21 @@ class SQLiteStore:
                     metric TEXT NOT NULL,
                     value REAL NOT NULL,
                     score REAL NOT NULL,
-                    reason TEXT NOT NULL
+                    reason TEXT NOT NULL,
+                    device_uptime_ms INTEGER,
+                    host_monotonic_ns INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_alerts_time
                     ON alerts(timestamp DESC);
                 """
             )
+            for table in ("telemetry", "alerts"):
+                columns = {
+                    row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+                }
+                for name in ("device_uptime_ms", "host_monotonic_ns"):
+                    if name not in columns:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} INTEGER")
 
     async def write_batch(
         self, rows: list[tuple[Any, ...]], alerts: list[tuple[Any, ...]]
@@ -62,14 +73,14 @@ class SQLiteStore:
     ) -> None:
         with self._connect() as connection:
             connection.executemany(
-                "INSERT INTO telemetry(timestamp, sensor_id, metric, value, anomaly, score) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO telemetry(timestamp, sensor_id, metric, value, anomaly, score, "
+                "device_uptime_ms, host_monotonic_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             if alerts:
                 connection.executemany(
-                    "INSERT INTO alerts(timestamp, sensor_id, metric, value, score, reason) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO alerts(timestamp, sensor_id, metric, value, score, reason, "
+                    "device_uptime_ms, host_monotonic_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     alerts,
                 )
 
@@ -104,7 +115,8 @@ class SQLiteStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT timestamp, sensor_id, metric, value, anomaly, score "
+                f"SELECT timestamp, sensor_id, metric, value, anomaly, score, "
+                f"device_uptime_ms, host_monotonic_ns "
                 f"FROM telemetry {where} ORDER BY timestamp DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
@@ -116,7 +128,8 @@ class SQLiteStore:
     def _recent_alerts(self, limit: int) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT timestamp, sensor_id, metric, value, score, reason "
+                "SELECT timestamp, sensor_id, metric, value, score, reason, "
+                "device_uptime_ms, host_monotonic_ns "
                 "FROM alerts ORDER BY timestamp DESC LIMIT ?",
                 (limit,),
             ).fetchall()

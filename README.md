@@ -29,15 +29,23 @@ python simulator.py
 ```json
 {
   "points": [
-    {"sensor_id": "motor-1", "metric": "current", "value": 2.4},
+    {
+      "sensor_id": "motor-1",
+      "metric": "current",
+      "value": 2.4,
+      "device_uptime_ms": 12500,
+      "host_monotonic_ns": 987654321000
+    },
     {"sensor_id": "motor-1", "metric": "temperature", "value": 41.2}
   ]
 }
 ```
 
-`timestamp` is optional and defaults to the current UTC time. A successful response means the points were accepted into the in-memory queue; SQLite writes are batched asynchronously. A full queue returns HTTP 503 so senders can retry with backoff.
+`timestamp` is optional and defaults to the current UTC time. `device_uptime_ms` is an optional non-negative device clock; `host_monotonic_ns` defaults to the collector's `time.monotonic_ns()` when omitted. Pydantic rejects non-finite numeric values.
 
-- `GET /api/health` — queue depth and write errors
+The ingestion queue is bounded and non-blocking: when it fills, the oldest queued samples are discarded so the newest live data can be admitted. Oversized incoming batches retain their newest points. The response includes `accepted` (incoming points retained), `dropped` (all samples discarded to make room for this request), and cumulative `total_dropped`; `GET /api/health` exposes the cumulative count as `dropped_samples`. SQLite writes remain batched asynchronously, and anomaly detection and alert publishing are unchanged.
+
+- `GET /api/health` - queue depth, dropped sample count, and write errors
 - `GET /api/history?limit=300&sensor_id=motor-1&metric=current&seconds=3600` — recent readings
 - `GET /api/alerts?limit=100` — persisted anomalies
 - `WS /ws` — live readings and alert events
@@ -46,7 +54,9 @@ python simulator.py
 
 The detector maintains a bounded per-sensor/per-metric rolling baseline. Once it has 20 baseline samples, it flags values with an absolute Z-score of at least 3. Flagged values are excluded from the baseline to reduce contamination. Tune `window_size`, `min_samples`, and `threshold` in `app/engine.py` for your equipment and sampling rate; validate thresholds against real operating data before relying on alerts.
 
-SQLite uses WAL mode, `synchronous=NORMAL`, indexed UTC timestamps, and batched transactions. All database work runs in a worker thread so requests and WebSocket handling don't block on synchronous SQLite calls. The queue is intentionally bounded; production senders should handle 503 responses, and deployments requiring durability across process crashes should add a durable broker before acknowledging ingestion.
+SQLite uses WAL mode, `synchronous=NORMAL`, indexed UTC timestamps, and batched transactions. A startup migration adds nullable `device_uptime_ms` and `host_monotonic_ns` columns to existing telemetry and alert tables; new samples persist both clocks. All database work runs in a worker thread so requests and WebSocket handling don't block on synchronous SQLite calls. Deployments requiring durability across process crashes should add a durable broker before acknowledging ingestion.
+
+For serial or other byte-stream readers, `app/framing.py` provides a hardware-independent incremental parser. Frames use `0xAA55`, a 16-bit big-endian payload length, payload bytes, and CRC-16/CCITT-FALSE over the length plus payload. `FrameParser.feed()` buffers fragments, rejects bad CRC/oversized frames, and resynchronizes without raising on corrupt input.
 
 ## Tests
 

@@ -1,0 +1,47 @@
+import asyncio
+import sqlite3
+from datetime import datetime, timezone
+
+from app.storage import SQLiteStore
+
+
+def test_startup_migrates_existing_database_and_persists_timestamps(tmp_path) -> None:
+    path = tmp_path / "legacy.db"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    legacy_timestamp = "2020-01-01T00:00:00+00:00"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE telemetry (
+                id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, sensor_id TEXT NOT NULL,
+                metric TEXT NOT NULL, value REAL NOT NULL, anomaly INTEGER NOT NULL DEFAULT 0,
+                score REAL
+            );
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, sensor_id TEXT NOT NULL,
+                metric TEXT NOT NULL, value REAL NOT NULL, score REAL NOT NULL, reason TEXT NOT NULL
+            );
+            """
+        )
+        connection.execute(
+            "INSERT INTO telemetry(timestamp, sensor_id, metric, value) VALUES (?, ?, ?, ?)",
+            (legacy_timestamp, "motor-1", "current", 1.0),
+        )
+
+    store = SQLiteStore(str(path))
+    asyncio.run(store.initialize())
+    asyncio.run(
+        store.write_batch(
+            [(timestamp, "motor-1", "current", 2.4, 0, None, 1250, 987654321)],
+            [(timestamp, "motor-1", "current", 9.0, 4.2, "spike", 1250, 987654322)],
+        )
+    )
+
+    history = asyncio.run(store.history(10))
+    assert history[0]["device_uptime_ms"] is None
+    assert history[1]["device_uptime_ms"] == 1250
+    assert history[1]["host_monotonic_ns"] == 987654321
+
+    alerts = asyncio.run(store.recent_alerts(10))
+    assert alerts[0]["device_uptime_ms"] == 1250
+    assert alerts[0]["host_monotonic_ns"] == 987654322
