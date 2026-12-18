@@ -113,7 +113,16 @@ class TelemetryEngine:
                 score, reason = self.detector.check(point)
                 anomaly = reason is not None
                 rows.append(
-                    (timestamp_text, point.sensor_id, point.metric, point.value, int(anomaly), score)
+                    (
+                        timestamp_text,
+                        point.sensor_id,
+                        point.metric,
+                        point.value,
+                        int(anomaly),
+                        score,
+                        point.device_uptime_ms,
+                        point.host_monotonic_ns,
+                    )
                 )
                 events.append({
                     "type": "telemetry",
@@ -121,16 +130,36 @@ class TelemetryEngine:
                     "sensor_id": point.sensor_id,
                     "metric": point.metric,
                     "value": point.value,
+                    "device_uptime_ms": point.device_uptime_ms,
+                    "host_monotonic_ns": point.host_monotonic_ns,
                     "anomaly": anomaly,
                     "score": score,
                 })
                 if anomaly:
-                    alert_row = (timestamp_text, point.sensor_id, point.metric, point.value, score, reason)
+                    alert_row = (
+                        timestamp_text,
+                        point.sensor_id,
+                        point.metric,
+                        point.value,
+                        score,
+                        reason,
+                        point.device_uptime_ms,
+                        point.host_monotonic_ns,
+                    )
                     alert_rows.append(alert_row)
                     alert_events.append({
                         "type": "alert",
                         "alert": dict(zip(
-                            ("timestamp", "sensor_id", "metric", "value", "score", "reason"),
+                            (
+                                "timestamp",
+                                "sensor_id",
+                                "metric",
+                                "value",
+                                "score",
+                                "reason",
+                                "device_uptime_ms",
+                                "host_monotonic_ns",
+                            ),
                             alert_row,
                         )),
                     })
