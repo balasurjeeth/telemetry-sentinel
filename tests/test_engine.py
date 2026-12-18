@@ -37,3 +37,19 @@ def test_detector_tracks_metrics_and_sensors_independently() -> None:
     score, reason = detector.check(point(1.0, sensor="motor-2"))
     assert score is None
     assert reason is None
+
+
+def test_submit_drops_oldest_samples_and_admits_newest() -> None:
+    from app.engine import TelemetryEngine
+
+    engine = TelemetryEngine(store=None, queue_size=3, batch_size=2)
+
+    assert engine.submit([point(1), point(2)]) == (2, 0)
+    assert engine.submit([point(3), point(4)]) == (2, 1)
+    assert [item.value for item in engine.queue._queue] == [2, 3, 4]
+    assert engine.submit([point(value) for value in (5, 6, 7, 8, 9)]) == (3, 5)
+    queued = [engine.queue.get_nowait() for _ in range(3)]
+    assert [item.value for item in queued] == [7, 8, 9]
+    for _ in queued:
+        engine.queue.task_done()
+    assert engine.dropped_samples == 6
