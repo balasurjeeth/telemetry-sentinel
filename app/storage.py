@@ -49,7 +49,9 @@ class SQLiteStore:
                     score REAL NOT NULL,
                     reason TEXT NOT NULL,
                     device_uptime_ms INTEGER,
-                    host_monotonic_ns INTEGER
+                    host_monotonic_ns INTEGER,
+                    alert_code TEXT NOT NULL DEFAULT 'ANOMALY',
+                    status TEXT NOT NULL DEFAULT 'triggered'
                 );
                 CREATE INDEX IF NOT EXISTS idx_alerts_time
                     ON alerts(timestamp DESC);
@@ -62,6 +64,17 @@ class SQLiteStore:
                 for name in ("device_uptime_ms", "host_monotonic_ns"):
                     if name not in columns:
                         connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} INTEGER")
+                if table == "alerts":
+                    if "alert_code" not in columns:
+                        connection.execute(
+                            "ALTER TABLE alerts ADD COLUMN alert_code TEXT NOT NULL "
+                            "DEFAULT 'ANOMALY'"
+                        )
+                    if "status" not in columns:
+                        connection.execute(
+                            "ALTER TABLE alerts ADD COLUMN status TEXT NOT NULL "
+                            "DEFAULT 'triggered'"
+                        )
 
     async def write_batch(
         self, rows: list[tuple[Any, ...]], alerts: list[tuple[Any, ...]]
@@ -83,6 +96,18 @@ class SQLiteStore:
                     "device_uptime_ms, host_monotonic_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     alerts,
                 )
+
+    async def write_alert_events(self, alerts: list[tuple[Any, ...]]) -> None:
+        await asyncio.to_thread(self._write_alert_events, alerts)
+
+    def _write_alert_events(self, alerts: list[tuple[Any, ...]]) -> None:
+        with self._connect() as connection:
+            connection.executemany(
+                "INSERT INTO alerts(timestamp, sensor_id, metric, value, score, reason, "
+                "device_uptime_ms, host_monotonic_ns, alert_code, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                alerts,
+            )
 
     async def prune_before(self, cutoff: datetime) -> tuple[int, int]:
         return await asyncio.to_thread(self._prune_before, cutoff)
@@ -143,8 +168,8 @@ class SQLiteStore:
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT timestamp, sensor_id, metric, value, score, reason, "
-                "device_uptime_ms, host_monotonic_ns "
-                "FROM alerts ORDER BY timestamp DESC LIMIT ?",
+                "device_uptime_ms, host_monotonic_ns, alert_code, status "
+                "FROM alerts ORDER BY timestamp DESC, id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
