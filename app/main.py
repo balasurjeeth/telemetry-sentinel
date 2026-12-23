@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
+from app.alerts import AlertPolicies
 from app.engine import TelemetryEngine
 from app.models import TelemetryBatch
 from app.storage import SQLiteStore
@@ -15,7 +16,10 @@ from app.storage import SQLiteStore
 logger = logging.getLogger(__name__)
 
 store = SQLiteStore(os.getenv("TELEMETRY_DB", "telemetry.db"))
-engine = TelemetryEngine(store)
+engine = TelemetryEngine(
+    store,
+    policies=AlertPolicies.from_json(os.getenv("TELEMETRY_ALERT_CONFIG")),
+)
 
 
 async def _prune_expired_data() -> None:

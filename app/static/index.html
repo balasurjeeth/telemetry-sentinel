@@ -15,10 +15,10 @@
 </head>
 <body>
   <h1>Telemetry Sentinel</h1>
-  <div class="muted">Live sensor readings · rolling Z-score anomaly detection</div>
+  <div class="muted">Live readings · hysteresis alerts · heartbeat monitoring · EWMA drift detection</div>
   <div class="status"><span id="connection">Connecting…</span><span id="count">0 readings</span></div>
   <canvas id="plot" aria-label="Recent sensor readings"></canvas>
-  <h2>Recent anomalies</h2><ul id="alerts"></ul>
+  <h2>Recent alerts</h2><ul id="alerts"></ul>
   <script>
     const canvas = document.getElementById('plot'), ctx = canvas.getContext('2d');
     const readings = [], maxPoints = 300;
@@ -39,7 +39,8 @@
     }
     function addAlert(a) {
       const li = document.createElement('li');
-      li.textContent = `${a.timestamp} · ${a.sensor_id}/${a.metric}: ${a.value} (z=${Number(a.score).toFixed(2)})`;
+      li.textContent = `${a.timestamp} · ${a.sensor_id}/${a.metric}: ${a.alert_code} ${a.status} (${a.value})`;
+      if (a.status === 'resolved') li.style.color = '#3fb950';
       document.getElementById('alerts').prepend(li);
       while (document.getElementById('alerts').children.length > 30) document.getElementById('alerts').lastChild.remove();
     }
@@ -56,7 +57,7 @@
       if (event.type === 'telemetry') {
         readings.push(event); if (readings.length > maxPoints) readings.shift();
         draw(); document.getElementById('count').textContent = `${readings.length} readings`;
-      } else if (event.type === 'alert') addAlert(event.alert);
+      } else if (event.type === 'alert' || event.type === 'alert_cleared') addAlert(event.alert);
     };
     loadHistory().catch(console.error); window.addEventListener('resize', draw);
   </script>
