@@ -13,6 +13,8 @@ class ChannelPolicy:
     low_clear: float | None = None
     cooldown_seconds: float | None = None
     expected_interval_seconds: float | None = None
+    ewma_alpha: float | None = None
+    drift_threshold: float | None = None
 
     def validate(self) -> None:
         if (self.high_trigger is None) != (self.high_clear is None):
@@ -30,6 +32,10 @@ class ChannelPolicy:
             and self.expected_interval_seconds <= 0
         ):
             raise ValueError("expected_interval_seconds must be positive")
+        if self.ewma_alpha is not None and not 0 < self.ewma_alpha <= 1:
+            raise ValueError("ewma_alpha must be greater than 0 and at most 1")
+        if self.drift_threshold is not None and self.drift_threshold <= 0:
+            raise ValueError("drift_threshold must be positive")
 
     @classmethod
     def from_mapping(cls, values: dict[str, Any]) -> "ChannelPolicy":
@@ -50,7 +56,10 @@ class AlertPolicies:
         channels: dict[tuple[str, str], ChannelPolicy] | None = None,
     ) -> None:
         self.defaults = defaults or ChannelPolicy(
-            cooldown_seconds=60.0, expected_interval_seconds=60.0
+            cooldown_seconds=60.0,
+            expected_interval_seconds=60.0,
+            ewma_alpha=0.2,
+            drift_threshold=3.0,
         )
         self.metrics = metrics or {
             "temperature": ChannelPolicy(high_trigger=70.0, high_clear=65.0)

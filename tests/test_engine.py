@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from threading import Event
 
 from app.alerts import AlertPolicies
-from app.engine import RollingZScore
+from app.engine import EWMADriftDetector, RollingZScore
 from app.models import TelemetryPoint
 
 
@@ -40,6 +40,24 @@ def test_detector_tracks_metrics_and_sensors_independently() -> None:
     score, reason = detector.check(point(1.0, sensor="motor-2"))
     assert score is None
     assert reason is None
+
+
+def test_ewma_detector_catches_gradual_drift_and_clears_on_recovery() -> None:
+    detector = EWMADriftDetector(min_samples=5)
+    for _ in range(5):
+        assert detector.score(point(4.2)) is None
+
+    scores = [
+        detector.score(point(4.2 + index * 0.002))
+        for index in range(1, 20)
+    ]
+    assert max(score for score in scores if score is not None) >= 3
+
+    recovered = [
+        detector.score(point(4.2))
+        for _ in range(20)
+    ]
+    assert recovered[-1] is not None and recovered[-1] < 1.5
 
 
 def test_submit_drops_oldest_samples_and_admits_newest() -> None:

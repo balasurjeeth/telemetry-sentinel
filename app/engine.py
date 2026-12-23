@@ -42,6 +42,36 @@ class RollingZScore:
         return score, reason
 
 
+class EWMADriftDetector:
+    def __init__(self, min_samples: int = 20) -> None:
+        if min_samples < 2:
+            raise ValueError("min_samples must be at least 2")
+        self.min_samples = min_samples
+        self._baseline: dict[tuple[str, str], list[float]] = defaultdict(list)
+        self._mean: dict[tuple[str, str], float] = {}
+        self._scale: dict[tuple[str, str], float] = {}
+        self._ewma: dict[tuple[str, str], float] = {}
+
+    def score(self, point: TelemetryPoint, alpha: float = 0.2) -> float | None:
+        if not 0 < alpha <= 1:
+            raise ValueError("alpha must be greater than 0 and at most 1")
+        key = (point.sensor_id, point.metric)
+        if key not in self._mean:
+            baseline = self._baseline[key]
+            baseline.append(point.value)
+            if len(baseline) < self.min_samples:
+                return None
+            mean = fmean(baseline)
+            deviation = pstdev(baseline)
+            self._mean[key] = mean
+            self._scale[key] = max(deviation, abs(mean) * 0.001, 1e-6)
+            self._ewma[key] = mean
+            return None
+
+        self._ewma[key] = alpha * point.value + (1 - alpha) * self._ewma[key]
+        return abs(self._ewma[key] - self._mean[key]) / self._scale[key]
+
+
 class TelemetryEngine:
     def __init__(
         self,
@@ -67,6 +97,8 @@ class TelemetryEngine:
         self.heartbeat_check_interval = heartbeat_check_interval
         self.dropped_samples = 0
         self.detector = RollingZScore()
+        self.drift_detector = EWMADriftDetector()
+        self._drift_active: set[tuple[str, str]] = set()
         self.policies = policies or AlertPolicies()
         self.alerts = HysteresisAlerts(self.policies)
         self._last_seen: dict[tuple[str, str], float] = {}
@@ -163,12 +195,39 @@ class TelemetryEngine:
                     timestamp = timestamp.replace(tzinfo=timezone.utc)
                 timestamp_text = timestamp.astimezone(timezone.utc).isoformat()
                 score, reason = self.detector.check(point)
-                transition = self.alerts.observe(point, time.monotonic())
+                now = time.monotonic()
+                key = (point.sensor_id, point.metric)
+                policy = self.policies.for_channel(*key)
+                drift_score = self.drift_detector.score(
+                    point, alpha=policy.ewma_alpha or 0.2
+                )
+                transition = self.alerts.observe(point, now)
+                if transition is None and drift_score is not None:
+                    drift_threshold = policy.drift_threshold or 3.0
+                    if key in self._drift_active:
+                        if drift_score <= drift_threshold * 0.5:
+                            self._drift_active.remove(key)
+                            transition = AlertTransition(
+                                "EWMA_DRIFT",
+                                "resolved",
+                                f"EWMA drift returned below {drift_threshold * 0.5:g} standard deviations",
+                            )
+                    elif (
+                        drift_score >= drift_threshold
+                        and self.alerts.allow_alert(*key, now)
+                    ):
+                        self._drift_active.add(key)
+                        transition = AlertTransition(
+                            "EWMA_DRIFT",
+                            "triggered",
+                            f"EWMA drift score {drift_score:.2f} exceeds "
+                            f"threshold {drift_threshold:.2f}",
+                        )
                 if (
                     transition is None
                     and reason is not None
                     and self.alerts.allow_alert(
-                        point.sensor_id, point.metric, time.monotonic()
+                        point.sensor_id, point.metric, now
                     )
                 ):
                     transition = AlertTransition("ANOMALY", "triggered", reason)
