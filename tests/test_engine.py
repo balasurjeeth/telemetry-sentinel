@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 from threading import Event
 
+from app.alerts import AlertPolicies
 from app.engine import RollingZScore
 from app.models import TelemetryPoint
 
@@ -79,6 +80,50 @@ def test_partial_batch_flushes_after_interval() -> None:
         try:
             assert await asyncio.to_thread(store.written.wait, 1)
             assert store.row_count == 1
+        finally:
+            await engine.stop()
+
+    asyncio.run(run())
+
+
+def test_engine_emits_and_resolves_node_offline_alert() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.alert_rows = []
+
+        async def write_batch(self, rows, alerts) -> None:
+            self.alert_rows.extend(alerts)
+
+    async def run() -> None:
+        from app.engine import TelemetryEngine
+
+        store = Store()
+        engine = TelemetryEngine(
+            store=store,
+            flush_interval_seconds=0.005,
+            policies=AlertPolicies.from_json(
+                '{"defaults":{"expected_interval_seconds":0.01,"cooldown_seconds":0}}'
+            ),
+            heartbeat_check_interval=0.005,
+        )
+        subscriber = engine.subscribe()
+        await engine.start()
+        engine.submit([point(4.2)])
+        try:
+            while True:
+                event = await asyncio.wait_for(subscriber.get(), timeout=1)
+                if event["type"] == "alert":
+                    assert event["alert"]["alert_code"] == "NODE_OFFLINE"
+                    break
+            assert [row[9] for row in store.alert_rows] == ["triggered"]
+
+            await asyncio.sleep(0.04)
+            assert [row[9] for row in store.alert_rows] == ["triggered"]
+
+            engine.submit([point(4.1)])
+            await asyncio.wait_for(engine.queue.join(), timeout=1)
+            assert [row[9] for row in store.alert_rows] == ["triggered", "resolved"]
+            assert store.alert_rows[-1][8] == "NODE_OFFLINE"
         finally:
             await engine.stop()
 

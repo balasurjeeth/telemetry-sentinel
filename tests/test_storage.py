@@ -33,7 +33,12 @@ def test_startup_migrates_existing_database_and_persists_timestamps(tmp_path) ->
     asyncio.run(
         store.write_batch(
             [(timestamp, "motor-1", "current", 2.4, 0, None, 1250, 987654321)],
-            [(timestamp, "motor-1", "current", 9.0, 4.2, "spike", 1250, 987654322)],
+            [
+                (
+                    timestamp, "motor-1", "current", 9.0, 4.2, "spike", 1250,
+                    987654322, "ANOMALY", "triggered",
+                )
+            ],
         )
     )
 
@@ -102,8 +107,14 @@ def test_prune_before_removes_expired_telemetry_and_alerts(tmp_path) -> None:
                 (recent_timestamp, "motor-1", "current", 2.0, 0, None, None, None),
             ],
             [
-                (old_timestamp, "motor-1", "current", 8.0, 4.0, "spike", None, None),
-                (recent_timestamp, "motor-1", "current", 9.0, 4.5, "spike", None, None),
+                (
+                    old_timestamp, "motor-1", "current", 8.0, 4.0, "spike",
+                    None, None, "ANOMALY", "triggered",
+                ),
+                (
+                    recent_timestamp, "motor-1", "current", 9.0, 4.5, "spike",
+                    None, None, "ANOMALY", "triggered",
+                ),
             ],
         )
     )

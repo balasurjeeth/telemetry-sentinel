@@ -2,10 +2,12 @@ import asyncio
 import logging
 import math
 from collections import defaultdict, deque
-from datetime import timezone
+from datetime import datetime, timezone
 from statistics import fmean, pstdev
+import time
 from typing import Any
 
+from app.alerts import AlertPolicies, AlertTransition, HysteresisAlerts
 from app.models import TelemetryPoint
 from app.storage import SQLiteStore
 
@@ -47,6 +49,8 @@ class TelemetryEngine:
         queue_size: int = 10_000,
         batch_size: int = 500,
         flush_interval_seconds: float = 0.25,
+        policies: AlertPolicies | None = None,
+        heartbeat_check_interval: float = 1.0,
     ) -> None:
         if queue_size < 1:
             raise ValueError("queue_size must be positive")
@@ -54,20 +58,39 @@ class TelemetryEngine:
             raise ValueError("batch_size must be positive")
         if flush_interval_seconds <= 0:
             raise ValueError("flush_interval_seconds must be positive")
+        if heartbeat_check_interval <= 0:
+            raise ValueError("heartbeat_check_interval must be positive")
         self.store = store
         self.queue: asyncio.Queue[TelemetryPoint] = asyncio.Queue(maxsize=queue_size)
         self.batch_size = batch_size
         self.flush_interval_seconds = flush_interval_seconds
+        self.heartbeat_check_interval = heartbeat_check_interval
         self.dropped_samples = 0
         self.detector = RollingZScore()
+        self.policies = policies or AlertPolicies()
+        self.alerts = HysteresisAlerts(self.policies)
+        self._last_seen: dict[tuple[str, str], float] = {}
+        self._last_points: dict[tuple[str, str], TelemetryPoint] = {}
+        self._offline: set[tuple[str, str]] = set()
         self.write_errors = 0
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._worker: asyncio.Task[None] | None = None
+        self._heartbeat_worker: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         self._worker = asyncio.create_task(self._run(), name="telemetry-writer")
+        self._heartbeat_worker = asyncio.create_task(
+            self._monitor_heartbeats(), name="telemetry-heartbeat-monitor"
+        )
 
     async def stop(self) -> None:
+        if self._heartbeat_worker is not None:
+            self._heartbeat_worker.cancel()
+            try:
+                await self._heartbeat_worker
+            except asyncio.CancelledError:
+                pass
+            self._heartbeat_worker = None
         if self._worker is not None:
             await self.queue.join()
             self._worker.cancel()
@@ -88,8 +111,12 @@ class TelemetryEngine:
         dropped_from_request = len(points) - len(admitted_points)
         dropped = queued_to_drop + dropped_from_request
         self.dropped_samples += dropped
+        received_at = time.monotonic()
         for point in admitted_points:
             self.queue.put_nowait(point)
+            key = (point.sensor_id, point.metric)
+            self._last_seen[key] = received_at
+            self._last_points[key] = point
         return len(admitted_points), dropped
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
@@ -129,13 +156,25 @@ class TelemetryEngine:
             alert_rows: list[tuple[Any, ...]] = []
             events: list[dict[str, Any]] = []
             alert_events: list[dict[str, Any]] = []
+            recovered_channels: set[tuple[str, str]] = set()
             for point in batch:
                 timestamp = point.timestamp
                 if timestamp.tzinfo is None:
                     timestamp = timestamp.replace(tzinfo=timezone.utc)
                 timestamp_text = timestamp.astimezone(timezone.utc).isoformat()
                 score, reason = self.detector.check(point)
-                anomaly = reason is not None
+                transition = self.alerts.observe(point, time.monotonic())
+                if (
+                    transition is None
+                    and reason is not None
+                    and self.alerts.allow_alert(
+                        point.sensor_id, point.metric, time.monotonic()
+                    )
+                ):
+                    transition = AlertTransition("ANOMALY", "triggered", reason)
+                anomaly = reason is not None or (
+                    transition is not None and transition.status == "triggered"
+                )
                 rows.append(
                     (
                         timestamp_text,
@@ -159,40 +198,32 @@ class TelemetryEngine:
                     "anomaly": anomaly,
                     "score": score,
                 })
-                if anomaly:
-                    alert_row = (
-                        timestamp_text,
-                        point.sensor_id,
-                        point.metric,
-                        point.value,
-                        score,
-                        reason,
-                        point.device_uptime_ms,
-                        point.host_monotonic_ns,
+                if transition is not None:
+                    alert_rows.append(
+                        self._alert_row(point, timestamp_text, score, transition)
                     )
-                    alert_rows.append(alert_row)
-                    alert_events.append({
-                        "type": "alert",
-                        "alert": dict(zip(
-                            (
-                                "timestamp",
-                                "sensor_id",
-                                "metric",
-                                "value",
-                                "score",
-                                "reason",
-                                "device_uptime_ms",
-                                "host_monotonic_ns",
-                            ),
-                            alert_row,
-                        )),
-                    })
+                    alert_events.append(
+                        self._alert_event(point, timestamp_text, score, transition)
+                    )
+                key = (point.sensor_id, point.metric)
+                if key in self._offline:
+                    recovered_channels.add(key)
+                    online = AlertTransition(
+                        "NODE_OFFLINE", "resolved", "Telemetry resumed"
+                    )
+                    alert_rows.append(
+                        self._alert_row(point, timestamp_text, score, online)
+                    )
+                    alert_events.append(
+                        self._alert_event(point, timestamp_text, score, online)
+                    )
             try:
                 await self.store.write_batch(rows, alert_rows)
             except Exception:
                 self.write_errors += 1
                 logger.exception("Failed to persist a telemetry batch; batch was discarded")
             else:
+                self._offline.difference_update(recovered_channels)
                 for event in events:
                     self._publish(event)
                 for event in alert_events:
@@ -200,3 +231,90 @@ class TelemetryEngine:
             finally:
                 for _ in batch:
                     self.queue.task_done()
+
+    async def _monitor_heartbeats(self) -> None:
+        while True:
+            await asyncio.sleep(self.heartbeat_check_interval)
+            now = time.monotonic()
+            timestamp = datetime.now(timezone.utc).isoformat()
+            expired: list[tuple[tuple[str, str], TelemetryPoint]] = []
+            for key, last_seen in self._last_seen.items():
+                policy = self.policies.for_channel(*key)
+                interval = policy.expected_interval_seconds or 60.0
+                if key not in self._offline and now - last_seen >= interval * 3:
+                    expired.append((key, self._last_points[key]))
+            if not expired:
+                continue
+
+            alert_rows = []
+            alert_events = []
+            for _, point in expired:
+                transition = AlertTransition(
+                    "NODE_OFFLINE",
+                    "triggered",
+                    f"No telemetry for at least "
+                    f"{self.policies.for_channel(point.sensor_id, point.metric).expected_interval_seconds * 3:g} seconds",
+                )
+                alert_rows.append(
+                    self._alert_row(point, timestamp, 0.0, transition)
+                )
+                alert_events.append(
+                    self._alert_event(point, timestamp, 0.0, transition)
+                )
+            try:
+                await self.store.write_batch([], alert_rows)
+            except Exception:
+                self.write_errors += 1
+                logger.exception("Failed to persist node-offline alerts")
+            else:
+                self._offline.update(key for key, _ in expired)
+                for event in alert_events:
+                    self._publish(event)
+
+    @staticmethod
+    def _alert_row(
+        point: TelemetryPoint,
+        timestamp: str,
+        score: float | None,
+        transition: AlertTransition,
+    ) -> tuple[Any, ...]:
+        return (
+            timestamp,
+            point.sensor_id,
+            point.metric,
+            point.value,
+            score if score is not None else 0.0,
+            transition.reason,
+            point.device_uptime_ms,
+            point.host_monotonic_ns,
+            transition.code,
+            transition.status,
+        )
+
+    @classmethod
+    def _alert_event(
+        cls,
+        point: TelemetryPoint,
+        timestamp: str,
+        score: float | None,
+        transition: AlertTransition,
+    ) -> dict[str, Any]:
+        row = cls._alert_row(point, timestamp, score, transition)
+        return {
+            "type": "alert" if transition.status == "triggered" else "alert_cleared",
+            "alert": dict(zip(
+                (
+                    "timestamp",
+                    "sensor_id",
+                    "metric",
+                    "value",
+                    "score",
+                    "reason",
+                    "device_uptime_ms",
+                    "host_monotonic_ns",
+                    "alert_code",
+                    "status",
+                ),
+                row,
+            )),
+        }

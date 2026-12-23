@@ -93,7 +93,8 @@ class SQLiteStore:
             if alerts:
                 connection.executemany(
                     "INSERT INTO alerts(timestamp, sensor_id, metric, value, score, reason, "
-                    "device_uptime_ms, host_monotonic_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "device_uptime_ms, host_monotonic_ns, alert_code, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     alerts,
                 )
 
