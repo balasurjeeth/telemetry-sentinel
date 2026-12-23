@@ -41,3 +41,23 @@ def test_alert_policy_rejects_invalid_hysteresis() -> None:
         AlertPolicies.from_json(
             '{"metrics":{"temperature":{"high_trigger":65,"high_clear":70}}}'
         )
+
+
+def test_channel_overrides_inherit_defaults_and_temperature_hysteresis() -> None:
+    policies = AlertPolicies.from_json(
+        '{"defaults":{"cooldown_seconds":5},'
+        '"metrics":{"temperature":{"cooldown_seconds":7}},'
+        '"channels":{"motor-1":{"temperature":{"expected_interval_seconds":30}}}}'
+    )
+
+    policy = policies.for_channel("motor-1", "temperature")
+
+    assert (policy.high_trigger, policy.high_clear) == (70.0, 65.0)
+    assert policy.cooldown_seconds == 7
+    assert policy.expected_interval_seconds == 30
+    assert policy.ewma_alpha == 0.2
+
+
+def test_alert_policy_rejects_non_numeric_fields() -> None:
+    with pytest.raises(ValueError, match="cooldown_seconds must be a number"):
+        AlertPolicies.from_json('{"defaults":{"cooldown_seconds":"soon"}}')

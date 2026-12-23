@@ -39,11 +39,18 @@ class ChannelPolicy:
 
     @classmethod
     def from_mapping(cls, values: dict[str, Any]) -> "ChannelPolicy":
+        if not isinstance(values, dict):
+            raise ValueError("An alert policy must be a JSON object")
         allowed = {field.name for field in fields(cls)}
         unknown = values.keys() - allowed
         if unknown:
             raise ValueError(f"Unknown alert policy fields: {', '.join(sorted(unknown))}")
-        policy = cls(**values)
+        parsed: dict[str, float] = {}
+        for name, value in values.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number")
+            parsed[name] = float(value)
+        policy = cls(**parsed)
         policy.validate()
         return policy
 
@@ -61,9 +68,15 @@ class AlertPolicies:
             ewma_alpha=0.2,
             drift_threshold=3.0,
         )
-        self.metrics = metrics or {
+        self.metrics = {
             "temperature": ChannelPolicy(high_trigger=70.0, high_clear=65.0)
         }
+        for metric, policy in (metrics or {}).items():
+            self.metrics[metric] = (
+                self._merge(self.metrics[metric], policy)
+                if metric in self.metrics
+                else policy
+            )
         self.channels = channels or {}
 
     @classmethod
@@ -76,16 +89,43 @@ class AlertPolicies:
         unknown = config.keys() - {"defaults", "metrics", "channels"}
         if unknown:
             raise ValueError(f"Unknown alert configuration sections: {', '.join(sorted(unknown))}")
-        defaults = ChannelPolicy.from_mapping(config.get("defaults", {}))
+        default_values = ChannelPolicy.from_mapping(config.get("defaults", {}))
+        default_base = ChannelPolicy(
+            cooldown_seconds=60.0,
+            expected_interval_seconds=60.0,
+            ewma_alpha=0.2,
+            drift_threshold=3.0,
+        )
+        defaults = cls._merge(default_base, default_values)
+        metric_config = config.get("metrics", {})
+        channel_config = config.get("channels", {})
+        if not isinstance(metric_config, dict) or not isinstance(channel_config, dict):
+            raise ValueError("Alert metrics and channels must be JSON objects")
         metrics = {
             metric: ChannelPolicy.from_mapping(values)
-            for metric, values in config.get("metrics", {}).items()
+            for metric, values in metric_config.items()
         }
         channels: dict[tuple[str, str], ChannelPolicy] = {}
-        for sensor_id, sensor_policies in config.get("channels", {}).items():
+        for sensor_id, sensor_policies in channel_config.items():
+            if not isinstance(sensor_policies, dict):
+                raise ValueError(f"Policies for channel {sensor_id} must be a JSON object")
             for metric, values in sensor_policies.items():
                 channels[(sensor_id, metric)] = ChannelPolicy.from_mapping(values)
         return cls(defaults=defaults, metrics=metrics, channels=channels)
+
+    @staticmethod
+    def _merge(base: ChannelPolicy, override: ChannelPolicy) -> ChannelPolicy:
+        values = {
+            field.name: getattr(base, field.name) for field in fields(ChannelPolicy)
+        }
+        values.update({
+            field.name: getattr(override, field.name)
+            for field in fields(ChannelPolicy)
+            if getattr(override, field.name) is not None
+        })
+        policy = ChannelPolicy(**values)
+        policy.validate()
+        return policy
 
     def for_channel(self, sensor_id: str, metric: str) -> ChannelPolicy:
         values: dict[str, float | None] = {

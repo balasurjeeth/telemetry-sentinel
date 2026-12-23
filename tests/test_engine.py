@@ -146,3 +146,36 @@ def test_engine_emits_and_resolves_node_offline_alert() -> None:
             await engine.stop()
 
     asyncio.run(run())
+
+
+def test_engine_persists_hysteresis_trigger_and_clear_events() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.alert_rows = []
+
+        async def write_batch(self, rows, alerts) -> None:
+            self.alert_rows.extend(alerts)
+
+    async def run() -> None:
+        from app.engine import TelemetryEngine
+
+        store = Store()
+        policies = AlertPolicies.from_json(
+            '{"defaults":{"cooldown_seconds":0}}'
+        )
+        engine = TelemetryEngine(store=store, policies=policies)
+        await engine.start()
+        try:
+            engine.submit([point(70, metric="temperature")])
+            await asyncio.wait_for(engine.queue.join(), timeout=1)
+            engine.submit([point(65, metric="temperature")])
+            await asyncio.wait_for(engine.queue.join(), timeout=1)
+
+            assert [row[8] for row in store.alert_rows] == [
+                "THRESHOLD_HIGH", "THRESHOLD_HIGH"
+            ]
+            assert [row[9] for row in store.alert_rows] == ["triggered", "resolved"]
+        finally:
+            await engine.stop()
+
+    asyncio.run(run())

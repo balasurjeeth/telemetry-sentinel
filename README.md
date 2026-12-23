@@ -52,7 +52,15 @@ The ingestion queue is bounded and non-blocking: when it fills, the oldest queue
 
 ## Detection and storage
 
-The detector maintains a bounded per-sensor/per-metric rolling baseline. Once it has 20 baseline samples, it flags values with an absolute Z-score of at least 3. Flagged values are excluded from the baseline to reduce contamination. Tune `window_size`, `min_samples`, and `threshold` in `app/engine.py` for your equipment and sampling rate; validate thresholds against real operating data before relying on alerts.
+The detector maintains a bounded per-sensor/per-metric rolling baseline. Once it has 20 baseline samples, it flags values with an absolute Z-score of at least 3. An EWMA detector also tracks gradual drift against the initial 20-sample calibration baseline; its default alpha is 0.2 and it triggers at 3 standard deviations, clearing below 1.5. Both detectors can be tuned per metric or channel through `TELEMETRY_ALERT_CONFIG`.
+
+Temperature channels default to a high alert at 70 and clear at 65. Trigger alerts are suppressed by a per-channel 60-second cooldown; active threshold alerts do not repeat while values remain outside the hysteresis band. Low thresholds can also be configured. Heartbeat monitoring tracks channels after their first accepted sample and emits `NODE_OFFLINE` after three expected intervals without telemetry; a returning channel resolves the alert. Defaults are configurable with a JSON environment variable, for example:
+
+```powershell
+$env:TELEMETRY_ALERT_CONFIG = '{"defaults":{"cooldown_seconds":60,"expected_interval_seconds":60,"ewma_alpha":0.2,"drift_threshold":3},"metrics":{"temperature":{"high_trigger":70,"high_clear":65}},"channels":{"motor-1":{"temperature":{"expected_interval_seconds":30,"high_trigger":80,"high_clear":75}}}}'
+```
+
+Metric policies override defaults, and channel policies override metric policies. A channel-specific policy can set high/low thresholds and clear levels, cooldown, heartbeat interval, EWMA alpha, and drift threshold. Channels that have never sent a sample are not known to the heartbeat monitor.
 
 SQLite uses WAL mode, `synchronous=NORMAL`, indexed UTC timestamps, and batched transactions. The writer flushes at 500 rows or after 250 ms, whichever comes first. A background retention task removes telemetry and alerts older than seven days at startup and hourly thereafter. A startup migration adds nullable `device_uptime_ms` and `host_monotonic_ns` columns to existing telemetry and alert tables; new samples persist both clocks. All database work runs in a worker thread so requests and WebSocket handling don't block on synchronous SQLite calls. Deployments requiring durability across process crashes should add a durable broker before acknowledging ingestion.
 

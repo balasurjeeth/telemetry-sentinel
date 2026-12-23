@@ -234,6 +234,11 @@ class TelemetryEngine:
                 anomaly = reason is not None or (
                     transition is not None and transition.status == "triggered"
                 )
+                alert_score = (
+                    drift_score
+                    if transition is not None and transition.code == "EWMA_DRIFT"
+                    else score
+                )
                 rows.append(
                     (
                         timestamp_text,
@@ -259,10 +264,10 @@ class TelemetryEngine:
                 })
                 if transition is not None:
                     alert_rows.append(
-                        self._alert_row(point, timestamp_text, score, transition)
+                        self._alert_row(point, timestamp_text, alert_score, transition)
                     )
                     alert_events.append(
-                        self._alert_event(point, timestamp_text, score, transition)
+                        self._alert_event(point, timestamp_text, alert_score, transition)
                     )
                 key = (point.sensor_id, point.metric)
                 if key in self._offline:
